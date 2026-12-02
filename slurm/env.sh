@@ -11,6 +11,9 @@ export OLLAMA_MODELS="$NL2SQL_SCRATCH/ollama-models"          # model weights (~
 export HF_HOME="$NL2SQL_SCRATCH/huggingface"                  # dataset + tokenizers
 export UV_CACHE_DIR="$NL2SQL_SCRATCH/uv-cache"
 export PATH="$OLLAMA_DIR/bin:$HOME/.local/bin:$PATH"
+# CUDA's compiled-kernel cache (default ~/.nv, 256 MB): bigger and on scratch, kept across jobs
+export CUDA_CACHE_PATH="$NL2SQL_SCRATCH/cuda-cache"
+export CUDA_CACHE_MAXSIZE=4294967296
 
 # Keep the model loaded for the whole job; one request at a time (sequential runs, clean timing).
 export OLLAMA_KEEP_ALIVE=-1

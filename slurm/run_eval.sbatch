@@ -42,10 +42,21 @@ trap 'kill $SERVER 2>/dev/null || true' EXIT
 for _ in $(seq 120); do curl -sf "http://$OLLAMA_HOST/api/tags" >/dev/null && break; sleep 1; done
 curl -sf "http://$OLLAMA_HOST/api/tags" >/dev/null || { echo "Ollama did not start"; cat "$OLLAMA_LOG"; exit 1; }
 
-# Load the model once with the run's context size, so the first question does not pay for it.
-curl -sf "http://$OLLAMA_HOST/api/chat" -d "{\"model\": \"${OLLAMA_TAG[$MODEL]}\", \"stream\": false,
-    \"think\": false, \"messages\": [{\"role\": \"user\", \"content\": \"Hi\"}],
-    \"options\": {\"num_ctx\": 32768, \"num_predict\": 1}}" >/dev/null
+# Warm up through the same client and request options as the run. The prompts must be long:
+# the first long prompt of a job pays a one-time GPU setup (~35 s in the smoke test, even with
+# the model loaded), which a short prompt does not trigger.
+python - <<PY
+import time
+from nl2sql.llm import make_client
+from nl2sql.tools import TOOL_SPECS
+llm = make_client("$MODEL", "ollama", "http://$OLLAMA_HOST", count_tokens=False)
+filler = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, value REAL);\n" * 120   # ~2k tokens
+for i, tools in enumerate([None, TOOL_SPECS, None]):
+    t = time.perf_counter()
+    r = llm.chat([{"role": "user", "content": filler + f"Warm-up {i}. Say hi."}], tools=tools)
+    print(f"warm-up {i + 1}: {time.perf_counter() - t:.1f}s (prompt eval {r.prompt_eval_s}s, "
+          f"load {r.load_s}s, {r.prompt_tokens} prompt tokens), error {r.error}")
+PY
 ollama ps
 grep -iE "inference compute|offload" "$OLLAMA_LOG" | tail -3 || true   # must say CUDA, all layers on GPU
 
