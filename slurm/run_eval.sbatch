@@ -49,5 +49,13 @@ curl -sf "http://$OLLAMA_HOST/api/chat" -d "{\"model\": \"${OLLAMA_TAG[$MODEL]}\
 ollama ps
 grep -iE "inference compute|offload" "$OLLAMA_LOG" | tail -3 || true   # must say CUDA, all layers on GPU
 
-python -m nl2sql.run_eval --models "$MODEL" --base-url "http://$OLLAMA_HOST" "$@"
+# SQLite over NFS is slow (and its file locking unreliable): copy the databases (1.4 GB) to the
+# node's local disk, as the Idiap docs recommend. Slurm deletes $TMPDIR when the job ends.
+DB_SRC=$(python -c "from nl2sql.data import find_db_root; print(find_db_root())")
+DB_LOCAL="${TMPDIR:-/tmp}/dev_databases"
+echo "copying databases to $DB_LOCAL ..."
+cp -r "$DB_SRC" "$DB_LOCAL"
+du -sh "$DB_LOCAL"
+
+python -m nl2sql.run_eval --models "$MODEL" --base-url "http://$OLLAMA_HOST" --db-root "$DB_LOCAL" "$@"
 echo "done $(date)"

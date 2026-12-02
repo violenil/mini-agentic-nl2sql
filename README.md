@@ -139,12 +139,29 @@ cd mini-agentic-nl2sql                                       # for a public repo
 ```
 
 **3. Install everything once** (~20–30 min, mostly downloads), in an interactive CPU session
-as the Idiap docs ask for installations:
+as the Idiap docs ask for installations. Type these one at a time: `salloc` opens a new shell
+on a compute node, so lines pasted together with it are not run inside that shell.
 ```bash
 salloc -A sedar -p cpu -c 4 --mem 16G -t 02:00:00
-bash slurm/setup.sh
-exit
 ```
+Wait for the prompt to change to the compute node (e.g. `[you@hcne01 ...]`), then:
+```bash
+bash slurm/setup.sh          # ends with the test results and "Setup done"
+exit                         # back to the workstation / login node
+```
+If it warns that gold queries failed (on the cluster, 701 and 705 on `codebase_community`, the
+largest database, fail over the network filesystem), copy the gold cache from the laptop, where
+all 500 ran. Gold results depend only on the databases and the gold SQL, so they are the same:
+```bash
+# on the laptop
+scp data/gold_cache/2025.pkl idiap:~/Private/mini-agentic-nl2sql/data/gold_cache/2025.pkl
+```
+The jobs copy the databases to the node's local disk (`$TMPDIR`) before running, so the
+model's queries do not hit the same problem.
+
+Submit all jobs from the workstation or login node, not from inside the `salloc` session.
+If the setup fails while installing Python packages because an older `.venv` already exists,
+run `rm -rf .venv` and run it again.
 `slurm/setup.sh` installs uv and the venv (Python 3.12), downloads the databases, and caches
 the questions and tokenizers (`python -m nl2sql.prepare`). It also precomputes the gold results,
 installs Ollama `$OLLAMA_VERSION` (default 0.40.19, the laptop's version) to `/idiap/temp`,
@@ -155,9 +172,11 @@ has no internet access, run `bash slurm/setup.sh` on the login node instead.
 **4. Smoke test** (one question, all six conditions, 9B only, a few minutes):
 ```bash
 sbatch --array=0 --time=00:30:00 slurm/run_eval.sbatch --question-ids 1505 --tag cluster-smoke
-squeue --me                                   # wait until it is gone
-cat logs/nl2sql_<jobid>_0.out
+squeue --me                                   # PD = waiting for a GPU, R = running
+cat logs/nl2sql_<jobid>_0.out                 # <jobid> = the number sbatch printed
 ```
+The log files appear only once the job starts running. Slurm writes them to `logs/`, which
+`slurm/setup.sh` creates; a job submitted without it fails without any log.
 Check in the `.out` file that `nvidia-smi` shows an RTX 3090 and that the Ollama lines say CUDA
 with all layers offloaded to the GPU (the full server log is `logs/ollama_<jobid>_0.log`). The
 summary table should list 6 runs. `python -m nl2sql.show results/cluster-smoke 9b C on 1505`
