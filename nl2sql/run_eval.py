@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pickle
 import random
 import threading
@@ -50,7 +51,10 @@ def gold_results(examples: list[Example], paths: dict[str, Path], cache_file: Pa
         cache[ex.question_id] = execute_sql(paths[ex.db_id], ex.gold_sql, timeout=config.GOLD_TIMEOUT_S)
     if todo:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_bytes(pickle.dumps(cache))
+        # atomic: two jobs (e.g. one per model on the cluster) may write the cache at the same time
+        tmp = cache_file.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_bytes(pickle.dumps(cache))
+        os.replace(tmp, cache_file)
     failed = [q for q in (e.question_id for e in examples) if not cache[q].ok]
     if failed:
         print(f"[warn] {len(failed)} gold queries failed and will be excluded from accuracy: {failed[:10]}")

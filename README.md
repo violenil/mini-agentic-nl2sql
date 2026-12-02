@@ -14,6 +14,8 @@ This is the code for the plan in `Mini Project Plan Agent vs. Single-Shot NL2SQL
 | Agent loop (C) | `nl2sql/agent.py`, `nl2sql/tool_backends.py` |
 | Evaluation runner | `nl2sql/run_eval.py`, `nl2sql/errors.py` (automatic error categories) |
 | Analysis notebook | `notebooks/analysis.ipynb`, helpers in `nl2sql/analysis.py` |
+| Offline cache (DBs, questions, tokenizers, gold) | `python -m nl2sql.prepare` |
+| Cluster (Slurm) | `slurm/setup.sh`, `slurm/run_eval.sbatch`, `slurm/env.sh`; see below |
 | Inspect one question | `python -m nl2sql.show results/<tag> <model> <A|B|C> <on|off> <question_id>` |
 | LLM clients | `nl2sql/llm.py` (Ollama native API / vLLM), `nl2sql/tokens.py` |
 
@@ -25,7 +27,7 @@ All limits and decoding settings are in `nl2sql/config.py`.
 uv venv .venv -p 3.12 && uv pip install -p .venv -r requirements.txt
 source .venv/bin/activate
 python -m nl2sql.download            # ~800 MB zip; extracts only the SQLite databases (~1.4 GB) to data/raw/
-pytest -q                            # 24 tests: toy database, scripted LLM, real MCP server
+pytest -q                            # 33 tests: toy database, scripted LLM, real MCP server
 
 # local models
 brew install ollama && ollama serve &
@@ -93,6 +95,111 @@ score (`--full` for untruncated outputs); the notebook has the same view. For th
 
 Useful flags: `--interleave` (for timing comparisons; see below), `--version 2025|2026`, `--tool-backend mcp|local`, `--max-steps`,
 `--presence-penalty`, `--question-ids 12 40 77`, `--no-token-count`, `--no-submit-at-cap`.
+
+## Running on the Idiap cluster (Slurm)
+
+### How the models are served: Ollama, installed in user space
+
+There is no root access, but Ollama does not need it: the official Linux release is a tarball
+with the binary and its CUDA libraries. Each job starts its own `ollama serve` on its GPU, runs
+the experiment against it and stops it. Why Ollama rather than vLLM:
+
+- **Same models and parsing as the laptop pilots.** Same model tags (4-bit weights), the same
+  Qwen chat template and tool-call parser, and the same client code (`--backend ollama`).
+- **Nothing heavy to install.** vLLM needs a ~10 GB PyTorch/CUDA Python stack, a version that
+  supports Qwen3.5 and the right tool-call parser.
+- **vLLM's advantage does not apply.** vLLM is faster by batching many requests at once, but our
+  runs are sequential on purpose (`--interleave`, timing).
+- **It fits a 24 GB RTX 3090.** The 4-bit 9B model is ~8 GB plus the 32k context. vLLM would
+  serve the full-precision weights (~19 GB for 9B), which leaves little room for the KV cache.
+
+Each run gets a whole GPU to itself, so its latency is far more reliable than on the laptop.
+Request the same GPU type (`rtx3090`) for every run you compare. Do not mix cluster and laptop
+results in one comparison: the weights Ollama pulls on Linux can be a different build than on
+macOS, and the hardware differs. Rerun the pilot on the cluster instead.
+
+Space: the home directory has a 20 GB quota, so Ollama, the model weights (~12 GB) and the
+Hugging Face/uv caches go to `/idiap/temp/$USER/nl2sql` (set in `slurm/env.sh`; not backed up,
+but everything there can be downloaded again). The code, databases (1.4 GB), venv and
+**results** stay in the checkout in your home directory, which is backed up.
+
+### Step by step
+
+**1. Log in** to the login node (needs your SSH keys; see the Idiap docs), e.g. `ssh idiap` or
+`ssh catogne.idiap.ch`, and make sure your `~/.bashrc` contains the Idiap environment line
+(`. /idiap/resource/software/initfiles/shrc`). Check which Slurm projects you may use with
+`Sproject`. The scripts use `--account=sedar` (as in your ontolog scripts); edit
+`slurm/run_eval.sbatch` or pass `-A <project>` to `sbatch` if this project uses another one.
+
+**2. Get the code**
+```bash
+mkdir -p ~/Private && cd ~/Private
+git clone git@github.com:violenil/mini-agentic-nl2sql.git   # needs a GitHub SSH key on the cluster;
+cd mini-agentic-nl2sql                                       # for a public repo, https:// works too
+```
+
+**3. Install everything once** (~20–30 min, mostly downloads), in an interactive CPU session
+as the Idiap docs ask for installations:
+```bash
+salloc -A sedar -p cpu -c 4 --mem 16G -t 02:00:00
+bash slurm/setup.sh
+exit
+```
+`slurm/setup.sh` installs uv and the venv (Python 3.12), downloads the databases, and caches
+the questions and tokenizers (`python -m nl2sql.prepare`). It also precomputes the gold results,
+installs Ollama `$OLLAMA_VERSION` (default 0.40.19, the laptop's version) to `/idiap/temp`,
+pulls `qwen3.5:9b` and `qwen3.5:4b`, and runs the tests. Re-running it skips finished steps.
+Jobs then run with `HF_HUB_OFFLINE=1`, so they never need the internet. If the `salloc` session
+has no internet access, run `bash slurm/setup.sh` on the login node instead.
+
+**4. Smoke test** (one question, all six conditions, 9B only, a few minutes):
+```bash
+sbatch --array=0 --time=00:30:00 slurm/run_eval.sbatch --question-ids 1505 --tag cluster-smoke
+squeue --me                                   # wait until it is gone
+cat logs/nl2sql_<jobid>_0.out
+```
+Check in the `.out` file that `nvidia-smi` shows an RTX 3090 and that the Ollama lines say CUDA
+with all layers offloaded to the GPU (the full server log is `logs/ollama_<jobid>_0.log`). The
+summary table should list 6 runs. `python -m nl2sql.show results/cluster-smoke 9b C on 1505`
+shows the agent's episode.
+
+**5. Pilot on the cluster** (20 questions × 6 conditions, both models in parallel). It replaces
+the laptop pilots as the reference and prints the projected hours for 200/500 questions:
+```bash
+sbatch --time=04:00:00 slurm/run_eval.sbatch --pilot --interleave --tag cluster-pilot
+```
+
+**6. Full runs.** Use the pilot's estimate for `--time`: up to 8 h counts as "short" with the
+loosest limits, up to 48 h as "medium". The default is 24 h.
+```bash
+sbatch slurm/run_eval.sbatch --interleave --tag cluster-full            # all 500, 9b + 4b
+sbatch slurm/run_eval.sbatch --n 200 --interleave --tag cluster-200     # or a stratified 200
+```
+If a job hits its time limit or crashes, submit the **same command** again: it resumes and
+skips the questions already done. Crashed questions are listed in
+`results/<tag>/logs/crashes.jsonl`.
+
+**7. Monitor**
+```bash
+squeue --me                                  # running / pending jobs
+tail -f logs/nl2sql_<jobid>_<task>.err       # progress bars
+sacct -j <jobid> --format=JobID,State,Elapsed,MaxRSS
+scancel <jobid>                              # cancel (both array tasks)
+```
+
+**8. Copy the results to the laptop** and analyse them there (notebook, `nl2sql.show`):
+```bash
+rsync -avz idiap:~/Private/mini-agentic-nl2sql/results/cluster-pilot/ results/cluster-pilot/
+```
+
+Notes:
+- `slurm/run_eval.sbatch` passes all its arguments to `python -m nl2sql.run_eval`, except
+  `--models`, which comes from the array index (0 = 9b, 1 = 4b). `--array=0` or `--array=1`
+  runs one model only.
+- Both models write to the same `results/<tag>/` folder (different files), as on the laptop.
+- Each job's Ollama server listens on its own port, so several jobs can share a node.
+- If extracting Ollama fails because `zstd` is missing, load it with `module load zstd`
+  (`ml spider zstd`) and re-run the setup.
 
 ## Design decisions
 
